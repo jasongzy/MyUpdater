@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" width="512" height="512">
+  <title>MyUpdater</title>
+  <linearGradient id="juice" x1=".22" y1="0" x2=".7" y2="1">
+    <stop stop-color="#e79059"/>
+    <stop offset="1" stop-color="#d9654a"/>
+  </linearGradient>
+  <path fill="#73b396" d="M222 141C147 155 88 107 75 32Q73 18 87 19C164 21 223 67 222 141Z"/>
+  <path fill="#418873" d="M202 135C188 69 223 18 303 11Q314 10 311 21Q296 114 202 135Z"/>
+  <g transform="translate(362 151)">
+    <circle r="137" fill="#e5985b"/>
+    <circle r="117" fill="#fff5e1"/>
+    <g fill="#f2bc70">
+      <path id="slice" d="M-7-23L-44-87Q-49-96-38-100Q0-114 38-100Q49-96 44-87L7-23Q0-12-7-23Z"/>
+      <use xlink:href="#slice" transform="rotate(60)"/>
+      <use xlink:href="#slice" transform="rotate(120)"/>
+      <use xlink:href="#slice" transform="rotate(300)"/>
+    </g>
+  </g>
+  <path fill="#a7bec2" d="M46 119H386Q420 119 416 155L382 442Q376 495 322 495H110Q56 495 50 442L16 155Q12 119 46 119Z"/>
+  <path fill="#fffdfa" d="M51 132H381Q406 132 403 157L369 437Q364 479 321 479H111Q68 479 63 437L29 157Q26 132 51 132Z"/>
+  <path fill="#f6c47c" d="M105 181C220 176 293 125 389 175L379 242L106 232Z"/>
+  <path fill="url(#juice)" d="M45 191C145 151 244 239 389 175L359 424Q355 461 319 461H113Q77 461 73 424Z"/>
+  <g id="update" transform="translate(216 322) rotate(-6)" fill="#fff">
+    <path id="arc" d="M-101-25A104 104 0 0 1 81-65L94-76Q104-84 105-71L109-16Q110-6 99-8L44-18Q31-21 42-30L55-41A69 69 0 0 0-67-17A17.5 17.5 0 0 1-101-25Z"/>
+    <use xlink:href="#arc" transform="rotate(180)"/>
+  </g>
+</svg>

@@ -1,358 +1,417 @@
 import os
 import sys
+import threading
+from concurrent.futures import CancelledError, Future
+from contextlib import redirect_stdout
+from functools import partial
+from io import StringIO
+from time import strftime
 
-import apps
-import utils.file_io as file_io
-from PyQt5.QtCore import (
-    QCoreApplication,
-    QEventLoop,
+from PySide6.QtCore import (
+    QEvent,
     QFileSystemWatcher,
     QObject,
     QProcess,
+    QPropertyAnimation,
     Qt,
-    QThread,
+    QThreadPool,
     QTimer,
     QUrl,
-    pyqtSignal,
+    Signal,
+    Slot,
 )
-from PyQt5.QtGui import QCursor, QDesktopServices, QFont, QIcon, QPalette, QPixmap, QTextCursor
-from PyQt5.QtWidgets import (
-    QAbstractItemView,
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
     QApplication,
-    QHeaderView,
+    QFrame,
+    QHBoxLayout,
     QLabel,
-    QMainWindow,
     QMessageBox,
-    QTableWidgetItem,
+    QPlainTextEdit,
+    QProgressBar,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
 )
-from Ui_updater import Ui_MainWindow
 
-COL_LOGO = 0
-COL_NAME = 1
-COL_DESC = 2
-COL_LOCAL_VERSION = 3
-COL_LATEST_VERSION = 4
-COL_GITHUB_BUTTON = 5
-COL_PATH_BUTTON = 6
-COL_UPDATE_BUTTON = 7
+import apps
+from utils import file_io
+from widgets import RES_DIR, ROOT_DIR, STATES, UPDATING, AppRow, IconButton, apply_theme, columns, label
 
-RES_DIR = "res/"
-CONFIG_PATH = "./config.ini"
-PWD = os.getcwd()
+FROZEN = getattr(sys, "frozen", False)
+CONFIG_PATH = os.path.abspath("config.ini")
+if not os.path.isfile(CONFIG_PATH):
+    CONFIG_PATH = os.path.join(os.path.dirname(sys.executable) if FROZEN else ROOT_DIR, "config.ini")
 
 
-class MyThread(QThread):
-    def __init__(self, item, action="init", parent=None):
-        super().__init__(parent)
-        self.item = item
-        self.action = action
-        self.module = APP_DICT[item]
+class TaskOutput(threading.local):
+    buffer = None
 
-    def run(self):
-        if self.action == "init":
-            self.module.init()
-        elif self.action == "update":
-            print("下载中...")
-            self.module.update(verbose=False)
+    def write(self, text: str) -> int:
+        stream = self.buffer or sys.__stdout__
+        return stream.write(text) if stream else len(text)
+
+    def flush(self) -> None:
+        if sys.__stdout__:
+            sys.__stdout__.flush()
 
 
-class QLabelButton(QLabel):
-    clicked = pyqtSignal()
-    DoubleClicked = pyqtSignal()
-
-    def __int__(self):
-        super().__init__()
-
-    # 重写鼠标单击事件
-    def mousePressEvent(self, QMouseEvent):
-        self.clicked.emit()
-
-    # 重写鼠标双击事件
-    def mouseDoubleClickEvent(self, e):
-        self.DoubleClicked.emit()
+output = TaskOutput()
 
 
-class MyMainWindow(QMainWindow, Ui_MainWindow):
-    # 将标准输出重定向到UI所用的*信号*
-    consolePrint = pyqtSignal(str)
+class MainWindow(QWidget):
+    completed = Signal(str, str, str)
+    progress = Signal(str, float, float)
+    question = Signal(str, object, str, str, tuple)
 
-    def __init__(self, parent=None):
-        super(MyMainWindow, self).__init__(parent)
-        self.setupUi(self)
+    def __init__(self) -> None:
+        super().__init__(objectName="window")
+        self.setWindowTitle("果酱的软件更新器")
+        self.setWindowIcon(QIcon(os.path.join(RES_DIR, "juice.ico")))
+        self.resize(1040, min(722, self.screen().availableGeometry().height() - 60))
+        self.setMinimumSize(860, 490)
+        self.closing = self.restart = False
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(8)
+        self.completed.connect(self.finish)
+        self.progress.connect(self.update_progress)
+        self.question.connect(self.ask)
+        self.rows = {}
+        self.modules = {}
+        self.active = set()
+        self.processed = 0
+        self.last_check = ""
 
-        # 将标准输出重定向到UI
-        self.stdoutbak = sys.stdout
-        self.stderrbak = sys.stderr
-        sys.stdout = self
-        self.consolePrint.connect(self.print_UI)
+        body = QVBoxLayout(self)
+        body.setContentsMargins(20, 18, 20, 10)
+        body.setSpacing(10)
+        top = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.setSpacing(9)
+        heading.addWidget(QLabel("软件更新", objectName="title"))
+        counts = QHBoxLayout()
+        counts.setSpacing(12)
+        self.overall = QProgressBar(objectName="overall", textVisible=False, accessibleName="任务进度")
+        self.overall.setFixedSize(144, 6)
+        self.counter = QLabel(objectName="counter")
+        self.available = QLabel(objectName="available")
+        self.summary = QLabel(objectName="summary")
+        counts.addWidget(self.overall)
+        counts.addWidget(self.counter)
+        counts.addWidget(self.available)
+        counts.addWidget(self.summary, 1)
+        heading.addLayout(counts)
+        top.addLayout(heading, 1)
+        self.refresh = IconButton("检查更新", "\ue895", "refresh")
+        self.refresh.setFixedSize(118, 38)
+        self.refresh.clicked.connect(self.check_all)
+        QShortcut(QKeySequence.StandardKey.Refresh, self, activated=self.refresh.click)
+        top.addWidget(self.refresh)
+        body.addLayout(top)
 
-        # 窗体背景色
-        palette = QPalette()
-        palette.setColor(QPalette.Background, Qt.white)
-        self.setPalette(palette)
-        self.tableWidget.setAlternatingRowColors(True)
-
-        # 行宽、列高均分整个窗口
-        # self.tableWidget.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tableWidget.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        # self.tableWidget.horizontalHeader().sectionResized.connect(self.tableWidget.resizeRowsToContents)
-        # 表格不可编辑、不可选中
-        self.tableWidget.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tableWidget.setSelectionMode(QAbstractItemView.NoSelection)
-        # self.tableWidget.setSelectionBehavior(QAbstractItemView.SelectRows)  # 选中单位为一行
-        self.tableWidget.setFocusPolicy(Qt.NoFocus)
-        # self.tableWidget.setShowGrid(True)
-
-        # 动态生成更新按钮和线程的字典，以便之后调用
-        self.update_button_dict = {}
-        self.thread_init_dict = {}
-        self.thread_update_dict = {}
-        for item in ID_LIST:
-            self.update_button_dict[item] = QLabelButton()
-            self.thread_init_dict[item] = MyThread(item, "init")
-            # 用 lambda 传递额外的参数
-            # self.thread_dict[item].finished.connect(lambda: self.update_ui(item))
-            # // ~~但不知为何，在循环中进行connect会导致所有额外参数(item)都相同~~
-            # // ~~手动写每一句connect是可行的~~
-            # !更新: 是由于Python的惰性求值特性。见https://zhuanlan.zhihu.com/p/37063984
-            # 因此此处改用QObject.sender()的方案
-            self.thread_init_dict[item].finished.connect(self.update_ui)
-            self.thread_update_dict[item] = MyThread(item, "update")
-            self.thread_update_dict[item].finished.connect(self.update_ui_all)
-            # 初始化各个APP的基本信息，但不检查更新
-            APP_DICT[item].init(check_release=False)
-        # 添加表格内容
-        row_index = 0  # 避免在循环内调用ROW_LIST.index(item)获取行号
-        for row_index, item in enumerate(ID_LIST):
-            self.tableWidget.insertRow(row_index)
-            self.tableWidget.setRowHeight(row_index, 64)
-            # name
-            name = QTableWidgetItem(" " * 3 + NAME_DICT[item])
-            self.tableWidget.setItem(row_index, COL_NAME, name)
-            # logo
-            label_logo = QLabelButton()
-            label_logo.setPixmap(QPixmap(LOGO_DICT[item]).scaledToWidth(40))
-            label_logo.setCursor(QCursor(Qt.PointingHandCursor))
-            label_logo.setAlignment(Qt.AlignCenter)
-            label_logo.setToolTip("双击运行")
-            self.tableWidget.setCellWidget(row_index, COL_LOGO, label_logo)
-            label_logo.DoubleClicked.connect(
-                lambda exe=APP_DICT[item].app.exe_path: (
-                    os.chdir(os.path.dirname(exe)),
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(exe)),
-                    os.chdir(PWD),
-                )
+        sheet = QFrame(objectName="sheet")
+        table = QVBoxLayout(sheet)
+        table.setContentsMargins(1, 1, 1, 6)
+        table.setSpacing(0)
+        header = QFrame(objectName="header")
+        header.setFixedHeight(36)
+        operations = label("操作")
+        operations.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        columns(header, label("应用"), label("版本"), label("状态"), operations)
+        header.layout().setContentsMargins(18, 0, 28, 0)
+        table.addWidget(header)
+        self.scroll = QScrollArea(widgetResizable=True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        content = QWidget(objectName="list")
+        listing = QVBoxLayout(content)
+        listing.setContentsMargins(0, 0, 0, 0)
+        listing.setSpacing(0)
+        for key, config in sorted(file_io.CONFIG.items()):
+            if key == "common" or config.get("enabled") == "0":
+                continue
+            module = apps.app_dict.get(config.get("module", key))
+            if module is None or module.ID != key:
+                raise ValueError(f"[{key}] 应用模块配置有误")
+            self.modules[key] = module
+            directory = config.get("path", "")
+            row = AppRow(
+                config.get("name", key),
+                config.get("logo", f"logo_{key}.png"),
+                module.app.repo,
+                module.app.repo_url,
+                directory,
+                os.path.join(directory, getattr(module, "FILENAME", "")),
             )
-            # github_button
-            label_github = QLabelButton()
-            label_github.setPixmap(QPixmap(os.path.join(RES_DIR, "github.svg")).scaledToWidth(35))
-            label_github.setCursor(QCursor(Qt.PointingHandCursor))
-            label_github.setAlignment(Qt.AlignCenter)
-            label_github.setToolTip(APP_DICT[item].app.repo_url)
-            self.tableWidget.setCellWidget(row_index, COL_GITHUB_BUTTON, label_github)
-            # 为lambda添加默认参数以解决惰性求值问题
-            label_github.clicked.connect(lambda url=APP_DICT[item].app.repo_url: QDesktopServices.openUrl(QUrl(url)))
-            # path_button
-            label_dir = QLabelButton()
-            label_dir.setPixmap(QPixmap(os.path.join(RES_DIR, "folder.svg")).scaledToWidth(35))
-            label_dir.setCursor(QCursor(Qt.PointingHandCursor))
-            label_dir.setToolTip(APP_DICT[item].app.local_dir)
-            label_dir.setAlignment(Qt.AlignCenter)
-            self.tableWidget.setCellWidget(row_index, COL_PATH_BUTTON, label_dir)
-            label_dir.clicked.connect(
-                lambda path=APP_DICT[item].app.local_dir: QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            row.action.clicked.connect(partial(self.start, key))
+            row.resumed.connect(self.summarize)
+            listing.addWidget(row)
+            self.rows[key] = row
+        listing.addStretch()
+        self.scroll.setWidget(content)
+        table.addWidget(self.scroll)
+        body.addWidget(sheet, 1)
+
+        footer = QHBoxLayout()
+        self.activity = IconButton("活动记录", "\ue70d", "activity", checkable=True)
+        self.activity.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.activity.setFixedSize(90, 28)
+        self.activity.toggled.connect(self.show_log)
+        footer.addWidget(self.activity)
+        footer.addStretch()
+        self.stamp = QLabel(objectName="stamp")
+        footer.addWidget(self.stamp)
+        body.addLayout(footer)
+        self.log = QPlainTextEdit(readOnly=True, maximumBlockCount=300)
+        self.log.setAccessibleName("活动记录")
+        self.log.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.log.setMaximumHeight(0)
+        self.slide = QPropertyAnimation(self.log, b"maximumHeight", self, duration=160)
+        body.addWidget(self.log)
+        self.watcher = QFileSystemWatcher([CONFIG_PATH], self)
+        self.changed = QTimer(self, singleShot=True, interval=400)
+        self.changed.timeout.connect(self.config_changed)
+        self.watcher.fileChanged.connect(lambda: self.changed.start())
+        self.summarize()
+        self.keyboard_navigation = False
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        kind = event.type()
+        if kind == QEvent.Type.KeyPress:
+            if event.key() in (
+                Qt.Key.Key_Tab,
+                Qt.Key.Key_Backtab,
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Right,
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+            ):
+                self.keyboard_navigation = True
+            return False
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.TouchBegin, QEvent.Type.Wheel):
+            self.keyboard_navigation = False
+            obj = self.focusWidget()
+        elif kind not in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            return False
+        if isinstance(obj, QWidget) and obj.window() is self:
+            # Qt also reports TabFocusReason when a focused button is hidden or disabled.
+            visible = (
+                kind == QEvent.Type.FocusIn
+                and self.keyboard_navigation
+                and event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
             )
-            # update_button
-            label_update = self.update_button_dict[item]
-            label_update.setPixmap(QPixmap(os.path.join(RES_DIR, "update.svg")).scaledToWidth(35))
-            label_update.setCursor(QCursor(Qt.PointingHandCursor))
-            label_update.setAlignment(Qt.AlignCenter)
-            label_update.setEnabled(False)
-            self.tableWidget.setCellWidget(row_index, COL_UPDATE_BUTTON, label_update)
-            label_update.clicked.connect(lambda item=item: self.thread_update_dict[item].start())
-            # 描述
-            desc = QTableWidgetItem(APP_DICT[item].app.repo)
-            desc_font = QFont()
-            desc_font.setFamily("Microsoft YaHei UI")
-            desc_font.setPixelSize(14)
-            desc.setFont(desc_font)
-            self.tableWidget.setItem(row_index, COL_DESC, desc)
+            target = self.scroll.parentWidget() if obj is self.scroll else obj
+            if bool(target.property("keyboardFocus")) != visible:
+                target.setProperty("keyboardFocus", visible)
+                target.style().polish(target)
+                target.update()
+        return False
 
-        # 手动调整列宽
-        self.tableWidget.horizontalHeader().setSectionResizeMode(COL_LOGO, QHeaderView.Interactive)
-        self.tableWidget.setColumnWidth(COL_LOGO, 80)
-        # name、desc列自适应
-        # 版本和按钮列固定宽度
-        for col_index in range(COL_LOCAL_VERSION, COL_LATEST_VERSION + 1):
-            self.tableWidget.horizontalHeader().setSectionResizeMode(col_index, QHeaderView.Interactive)
-            self.tableWidget.setColumnWidth(col_index, 100)
-        for col_index in range(COL_GITHUB_BUTTON, COL_UPDATE_BUTTON + 1):
-            self.tableWidget.horizontalHeader().setSectionResizeMode(col_index, QHeaderView.Interactive)
-            self.tableWidget.setColumnWidth(col_index, 50)
+    def show_log(self, show: bool) -> None:
+        self.activity.glyph.setText("\ue70e" if show else "\ue70d")
+        self.log.setFocusPolicy(Qt.FocusPolicy.StrongFocus if show else Qt.FocusPolicy.NoFocus)
+        self.slide.stop()
+        self.slide.setStartValue(self.log.maximumHeight())
+        self.slide.setEndValue(136 if show else 0)
+        self.slide.start()
 
-        # 刷新按钮
-        self.refreshButton.clicked.connect(self.onButtonClicked)
-        # self.refreshButton.setIcon(QIcon(os.path.join(RES_DIR, "refresh.svg")))
-        # self.refreshButton.setIconSize(QSize(60, 60))
-        self.checked_list = []  # 记录检查完毕的item
-        self.counter_num = 0
+    def record(self, text: str) -> None:
+        self.log.appendPlainText(f"{strftime('%H:%M:%S')}    {text}")
 
-        # 实时监测config.ini的改动
-        self.config_watcher = QFileSystemWatcher()
-        self.config_watcher.addPath(CONFIG_PATH)
-        self.config_watcher.fileChanged.connect(self.config_changed)
+    def show_progress(self, text: str, value: int = 0, total: int = 0) -> None:
+        self.overall.setVisible(bool(text))
+        self.counter.setVisible(bool(text))
+        self.counter.setText(text)
+        if text:
+            self.overall.setRange(0, total)
+            self.overall.setValue(value)
 
-        # 定时器用于在窗口显示后执行任务
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.window_showed)
-        self.timer.start(1000)
-
-        # __init__到此结束
-
-    # 将标准输出重定向到UI所用的*事件*
-    # 在外部调用print时，sys.stdout.write()被重定向到了self.write()
-    def write(self, info):
-        self.stdoutbak.write(info)
-        self.consolePrint.emit(info)
-        # !由于涉及多线程，直接在这里更新UI可能导致意外和错误
-        # 包括但不限于打印出的字符错乱
-        # 因此，更安全的方式是向UI发送信号，在槽函数中更新UI
-        # self.terminalText.moveCursor(QTextCursor.End)
-        # self.terminalText.insertPlainText(info)
-        # QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents | QEventLoop.ExcludeSocketNotifiers)
-
-    # 将标准输出重定向到UI所用的*槽函数*
-    def print_UI(self, info: str):
-        self.terminalText.moveCursor(QTextCursor.End)
-        if info.startswith("\r"):
-            lastLine = self.terminalText.textCursor()
-            lastLine.select(QTextCursor.LineUnderCursor)
-            lastLine.removeSelectedText()
-            self.terminalText.moveCursor(QTextCursor.StartOfLine, QTextCursor.MoveAnchor)
-            info = info.strip("\r")
-        self.terminalText.insertPlainText(info)
-        QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents | QEventLoop.ExcludeSocketNotifiers)
-
-    def thread_start_all(self):
-        for item in ID_LIST:
-            self.thread_init_dict[item].start()
-
-    def thread_stop_all(self):
-        for item in ID_LIST:
-            # self.thread_init_dict[item].terminate()
-            self.thread_init_dict[item].quit()
-
-    def update_ui(self, item="", verbose=True):
-        if not item:
-            item = QObject.sender(self).item
-        row_index = ID_LIST.index(item)
-        app = APP_DICT[item].app
-        version_font = QFont()
-        version_font.setFamily("Arial")
-        version_font.setPixelSize(16)
-
-        # local_version
-        local_version = QTableWidgetItem(app.local_version)
-        local_version.setFont(version_font)
-        local_version.setTextAlignment(Qt.AlignCenter)
-        local_version.setToolTip(app.local_version)
-        self.tableWidget.setItem(row_index, COL_LOCAL_VERSION, local_version)
-        # latest_version
-        latest_version = QTableWidgetItem(app.latest_version)
-        latest_version.setFont(version_font)
-        latest_version.setTextAlignment(int(Qt.AlignLeft | Qt.AlignVCenter))
-        latest_version.setToolTip(app.latest_version)
-        self.tableWidget.setItem(row_index, COL_LATEST_VERSION, latest_version)
-        is_latest = app.is_latest()
-        if is_latest == 1:
-            latest_version.setIcon(QIcon(os.path.join(RES_DIR, "equal.svg")))
-            self.update_button_dict[item].setEnabled(False)
-        elif is_latest == 0:
-            latest_version.setIcon(QIcon(os.path.join(RES_DIR, "right.svg")))
-            self.update_button_dict[item].setEnabled(True)
-            self.counter_num += 1
-            # self.set_row_background_color(row_index, 197, 237, 226)
-        elif is_latest == -1:
-            local_version.setText("未知")
-            latest_version.setIcon(QIcon(os.path.join(RES_DIR, "right.svg")))
-            self.update_button_dict[item].setEnabled(True)
-            self.counter_num += 1
+    def summarize(self) -> None:
+        states = [row.state for row in self.rows.values()]
+        checking = states.count("checking")
+        waiting = states.count("waiting")
+        pending = checking + sum(state in UPDATING for state in states)
+        ready = states.count("ready")
+        failed = states.count("check_failed") + states.count("update_failed")
+        total = self.processed + pending
+        if pending == waiting:
+            self.show_progress("")
+        elif total > 1:
+            self.show_progress(f"已处理 {self.processed} / {total}", self.processed, total)
         else:
-            latest_version.setIcon(QIcon(os.path.join(RES_DIR, "error.svg")))
-            self.update_button_dict[item].setEnabled(False)
-            # self.set_row_background_color(row_index, 250, 214, 214)
-            print(f"{NAME_DICT[item]}：无法找到最新版本下载地址！（{app.release_file_name}）")
+            self.show_progress("正在检查" if checking else "正在更新")
 
-        self.counter.setText(
-            f'<html><head/><body><p><span style=" color:#fe4365;">{self.counter_num}</span></p></body></html>'
-        )
-        self.checked_list.append(item)
-        if verbose:
-            if set(ID_LIST).issubset(self.checked_list):
-                print("全部检查完毕！")
+        self.available.setVisible(bool(ready))
+        self.available.setText(f"{ready} 项可更新" if ready else "")
+        counts = []
+        if waiting:
+            counts.append(f"{waiting} 项等待确认")
+        if failed:
+            counts.append(f"{failed} 项异常")
+        if not states:
+            counts.append("请在 config.ini 中启用应用")
+        elif not pending and not ready and not failed:
+            counts.append("全部应用已是最新")
+        self.summary.setText("   ·   ".join(counts))
+        self.refresh.setEnabled(bool(states) and not checking and len(self.active) < len(states))
+        self.refresh.set_caption("检查中…" if checking else "检查更新")
+        if states:
+            self.stamp.setText(f"共 {len(states)} 款应用" + (f"   ·   {self.last_check}" if self.last_check else ""))
 
-    # def set_row_background_color(self, row_index, r, g, b):
-    #     self.tableWidget.cellWidget(row_index, COL_LOGO).setStyleSheet(
-    #         f"QLabelButton{{background-color:rgb({r},{g},{b});}}"
-    #     )
-    #     for col_index in range(COL_NAME, COL_LATEST_VERSION):
-    #         self.tableWidget.item(row_index, col_index).setBackground(QColor(r, g, b))
+    def check_all(self) -> None:
+        self.processed = 0
+        for key in self.rows:
+            if key not in self.active:
+                self.start(key, check=True)
+        self.summarize()
 
-    def update_ui_all(self):
-        self.counter_num = 0
-        for item in ID_LIST:
-            self.update_ui(item, verbose=False)
-
-    def config_changed(self):
-        self.config_watcher.removePath(CONFIG_PATH)
-        choice = QMessageBox.information(
-            self,
-            "配置文件已修改",
-            "新配置将在软件重启后生效\n是否重新启动？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if choice == QMessageBox.Yes:
-            MainApp.quit()
-            # 重启
-            QProcess.startDetached(QApplication.applicationFilePath())
+    def start(self, key: str, *, check: bool = False) -> None:
+        if self.closing or key in self.active:
+            return
+        row = self.rows[key]
+        self.active.add(key)
+        checking = check or row.state == "check_failed"
+        if checking:
+            row.latest = ""
+            row.set_state("checking")
         else:
-            self.config_watcher.addPath(CONFIG_PATH)
+            row.set_state("starting")
+            self.record(f"{row.name}    开始更新")
+        self.pool.start(partial(self.run_task, key, checking))
+        if not check:
+            self.summarize()
 
-    def window_showed(self):
-        self.timer.stop()
-        print("启动完成，自动检查更新...")
-        self.thread_start_all()
+    def ask_worker(self, key: str, title: str, detail: str, *choices: str) -> int:
+        future = Future()
+        self.pool.releaseThread()
+        self.question.emit(key, future, title, detail, choices)
+        try:
+            return future.result()
+        finally:
+            self.pool.reserveThread()
 
-    def onButtonClicked(self):
-        self.thread_stop_all()
-        print("检查更新中...")
-        self.checked_list = []
-        self.counter_num = 0
-        self.thread_start_all()
+    def run_task(self, key: str, check: bool) -> None:
+        module = self.modules[key]
+        app = module.app
+        state = "check_failed" if check else "update_failed"
+        output.buffer = StringIO()
+        progress = file_io.download_progress.set(partial(self.progress.emit, key))
+        prompt = file_io.ask_user.set(partial(self.ask_worker, key))
+        try:
+            if self.closing and check:
+                return
+            if check:
+                app.latest_version = app.release_file_url = ""
+                module.init()
+                result = app.is_latest()
+                if result == 1:
+                    state = "latest"
+                elif result in (0, -1) and app.release_file_url:
+                    state = "ready"
+                elif app.latest_version:
+                    print(f"未找到指定的 Release 文件：{app.release_file_name}")
+            elif module.update(verbose=False) == 0:
+                if not os.path.isfile(app.exe_path):
+                    module.init(check_release=False)
+                state = "done"
+        except CancelledError:
+            print("已取消更新")
+            state = "ready"
+        except Exception as e:
+            print(f"{type(e).__name__}: {e}")
+        finally:
+            file_io.ask_user.reset(prompt)
+            file_io.download_progress.reset(progress)
+            detail = output.buffer.getvalue().strip()
+            output.buffer = None
+            self.completed.emit(key, state, detail)
+
+    @Slot(str, object, str, str, tuple)
+    def ask(self, key: str, future: Future, title: str, detail: str, choices: tuple[str, ...]) -> None:
+        if self.closing:
+            future.cancel()
+            return
+        row = self.rows[key]
+        row.ask(future, title, detail, choices)
+        self.summarize()
+        QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(row))
+
+    @Slot(str, float, float)
+    def update_progress(self, key: str, received: float, total: float) -> None:
+        percent = self.rows[key].progress(received, total)
+        if len(self.active) == 1 and not self.processed:
+            if percent == 100:
+                self.show_progress("正在安装")
+            else:
+                self.show_progress(f"正在下载 {percent}%", percent, 100)
+
+    @Slot(str, str, str)
+    def finish(self, key: str, state: str, detail: str) -> None:
+        self.active.remove(key)
+        self.processed = self.processed + 1 if self.active else 0
+        row = self.rows[key]
+        checking = row.state == "checking"
+        app = self.modules[key].app
+        row.local = "未知" if app.local_version == "0.0.0.0" else app.local_version
+        row.latest = app.latest_version
+        row.exe = app.exe_path
+        row.set_state(state, detail.splitlines()[-1] if detail else "")
+        if detail or not checking or state == "check_failed":
+            self.record(f"{row.name}    {detail or STATES[state][0]}")
+        if checking and not any(r.state == "checking" for r in self.rows.values()):
+            self.last_check = "上次检查 " + strftime("%H:%M:%S")
+            ready = sum(r.state == "ready" for r in self.rows.values())
+            self.record(f"检查完成，{ready} 项可更新" if ready else "检查完成")
+        self.summarize()
+        if self.closing and not self.active:
+            self.close()
+
+    def config_changed(self) -> None:
+        if self.closing:
+            return
+        if CONFIG_PATH not in self.watcher.files():
+            self.watcher.addPath(CONFIG_PATH)
+        reply = QMessageBox.question(self, "配置文件已修改", "重启后应用新配置，是否现在重启？")
+        if reply == QMessageBox.StandardButton.Yes:
+            self.restart = True
+            self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.active:
+            event.ignore()
+            self.closing = True
+            self.setEnabled(False)
+            self.setWindowTitle("正在等待任务结束…")
+            for row in self.rows.values():
+                if row.prompt:
+                    row.answer(None)
+            return
+        if self.restart:
+            args = [] if FROZEN else [os.path.abspath(__file__)]
+            if not QProcess.startDetached(sys.executable, args, os.getcwd())[0]:
+                QMessageBox.warning(self, "重启失败", "请手动重新启动软件更新器。")
+        event.accept()
 
 
 if __name__ == "__main__":
-    MainApp = QApplication(sys.argv)
-    # 清空QT_PLUGIN_PATH环境变量
-    # 否则用pyinstaller打包后运行时，启动其他Qt打包的程序将报错
-    if os.environ.get("QT_PLUGIN_PATH"):
-        del os.environ["QT_PLUGIN_PATH"]
-    if file_io.update_config(CONFIG_PATH):
-        QMessageBox.critical(None, "错误", "配置文件存在严重错误，\n请修正后再启动！")
-        QDesktopServices.openUrl(QUrl.fromLocalFile(CONFIG_PATH))
+    app = QApplication([sys.argv[0], "-platform", "windows:fontengine=freetype", *sys.argv[1:]])
+    os.environ.pop("QT_PLUGIN_PATH", None)
+    font = app.font()
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    app.setFont(font)
+    try:
+        if file_io.update_config(CONFIG_PATH):
+            raise ValueError(f"请检查配置文件及 [common] 节。\n{CONFIG_PATH}")
+        window = MainWindow()
+    except ValueError as error:
+        QMessageBox.critical(None, "配置错误", str(error))
+        if os.path.isfile(CONFIG_PATH):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(CONFIG_PATH))
         sys.exit(1)
-
-    ID_LIST = list(file_io.CONFIG.keys())
-    ID_LIST.remove("common")
-    ID_LIST.sort()
-    ID_LIST = [id for id in ID_LIST if file_io.get_config(id, "enabled") != "0"]
-    APP_DICT = dict(zip(ID_LIST, map(lambda id: apps.app_dict[file_io.get_config(id, "module", id)], ID_LIST)))
-    NAME_DICT = dict(zip(ID_LIST, map(lambda id: file_io.get_config(id, "name", id), ID_LIST)))
-    LOGO_DICT = dict(
-        zip(ID_LIST, map(lambda id: os.path.join(RES_DIR, file_io.get_config(id, "logo", f"logo_{id}.png")), ID_LIST))
-    )
-
-    MainWindow = MyMainWindow()
-    MainWindow.show()
-    sys.exit(MainApp.exec_())
+    apply_theme(app.styleHints().colorScheme())
+    app.styleHints().colorSchemeChanged.connect(apply_theme)
+    window.show()
+    QTimer.singleShot(0, window.check_all)
+    with redirect_stdout(output):
+        sys.exit(app.exec())

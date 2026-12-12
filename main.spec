@@ -1,17 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os
+import pkgutil
 
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=[f"apps.{name.removesuffix('.py')}" for name in os.listdir("apps") if name.endswith(".py")],
+    datas=[("res", "res"), ("style.qss", ".")],
+    hiddenimports=[module.name for module in pkgutil.iter_modules(["apps"], prefix="apps.")],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=["PyQt5", "PyQt6", "PySide2"],
     noarchive=False,
     optimize=0,
 )

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 32 32" width="32" height="32">
+  <title>MyUpdater</title>
+  <path fill="#73b396" d="M14 9Q5 10 4 1Q13 1 14 9Z"/>
+  <path fill="#418873" d="M12 9Q11 2 20 0Q19 7 12 9Z"/>
+  <circle cx="23" cy="9" r="9" fill="#e5985b"/>
+  <circle cx="23" cy="9" r="7" fill="#f2bc70" stroke="#fff5e1" stroke-width="1.3"/>
+  <path d="M23 9L19 3M23 9L26 2.5M23 9L30 10" stroke="#fff5e1" stroke-width="1.2"/>
+  <path fill="#a7bec2" d="M2 7H25Q28 7 27.6 10L25.5 28Q25 32 21 32H7Q3 32 2.5 28L.3 10Q0 7 2 7Z"/>
+  <path fill="#fffdfa" d="M2 8H25Q27 8 26.6 10L24.5 27Q24 30.5 21 30.5H7Q4 30.5 3.5 27L1.3 10Q1 8 2 8Z"/>
+  <path fill="#dd754e" d="M2.1 10C8 8.5 19 12.5 25.8 9.5L23.7 26.5Q23.4 29.5 20.5 29.5H7.5Q4.6 29.5 4.3 26.5Z"/>
+  <g transform="translate(14 20) rotate(-6) scale(.94)" fill="#fff">
+    <path id="arc" d="M-7.6-2.4A8 8 0 0 1 5.9-5.4L7-6.3Q7.6-6.8 7.7-6L8-1.4Q8-.8 7.4-.9L2.5-1.6Q1.8-1.7 2.3-2.1L3.6-3.2A4.8 4.8 0 0 0-4.6-1.5A1.57 1.57 0 0 1-7.6-2.4Z"/>
+    <use xlink:href="#arc" transform="rotate(180)"/>
+  </g>
+</svg>

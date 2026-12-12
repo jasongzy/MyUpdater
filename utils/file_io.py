@@ -7,13 +7,18 @@ import sys
 import tarfile
 import time
 import zipfile
+from collections.abc import Callable
+from contextvars import ContextVar
 from subprocess import CREATE_NO_WINDOW, PIPE, STDOUT, call, run
+from tempfile import NamedTemporaryFile
 
 import requests
 import win32api
 import win32security
 
 CONFIG = {}
+download_progress: ContextVar[Callable[[int, int], None] | None] = ContextVar("download_progress", default=None)
+ask_user: ContextVar[Callable[..., int] | None] = ContextVar("ask_user", default=None)
 
 
 class HiddenPrints:
@@ -45,11 +50,7 @@ def send2trash(path: str) -> int:
 
     shell32 = windll.shell32
     SHFileOperationW = shell32.SHFileOperationW
-    FO_MOVE = 1
-    FO_COPY = 2
     FO_DELETE = 3
-    FO_RENAME = 4
-    FOF_MULTIDESTFILES = 1
     FOF_SILENT = 4
     FOF_NOCONFIRMATION = 16
     FOF_ALLOWUNDO = 64
@@ -85,13 +86,13 @@ def read_config(path: str) -> dict:
     return config._sections
 
 
-def update_config(path: str):
+def update_config(path: str) -> int:
     global CONFIG
     CONFIG = read_config(path)
-    if not CONFIG:
+    if "common" not in CONFIG:
         return -1
     # 将proxy配置项转换为字典格式
-    if "common" in CONFIG and "proxy" in CONFIG["common"] and CONFIG["common"]["proxy"]:
+    if CONFIG["common"].get("proxy"):
         CONFIG["common"]["proxy_dict"] = {
             "http": CONFIG["common"]["proxy"],
             "https": CONFIG["common"]["proxy"],
@@ -116,23 +117,27 @@ def get_whitelist(section: str, default: str = "") -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
-def terminate_process(name: str, verbose=False):
-    tasklist = "".join(os.popen(f'tasklist /FI "IMAGENAME eq {name}"').readlines())
-    if "PID" in tasklist:  # 进程存在
-        if verbose:
-            while True:
-                print(f"{name} 正在运行，是否结束进程？(Y/N) ", end="")
-                choice = input().upper()
-                if choice == "N":
-                    return
-                elif choice == "Y":
-                    break
-                else:
-                    continue
-        os.system(f'taskkill /F /IM "{name}"')
+def _confirm(question: str) -> bool:
+    while True:
+        answer = input(f"{question} (Y/N) ").strip().upper()
+        if answer in ("Y", "N"):
+            return answer == "Y"
 
 
-def getFileProperties(fname):
+def terminate_process(name: str, verbose: bool = False) -> None:
+    command = ["tasklist", "/FI", f"IMAGENAME eq {name}"]
+    while b"PID" in run(command, stdout=PIPE, check=True, creationflags=CREATE_NO_WINDOW).stdout:
+        if ask := ask_user.get():
+            detail = "请先保存工作并关闭程序。强制结束会关闭所有同名进程。"
+            if ask(f"{name} 正在运行", detail, "重新检查", "强制结束") == 0:
+                continue
+        elif verbose and not _confirm(f"{name} 正在运行，是否结束进程？"):
+            return
+        run(["taskkill", "/F", "/IM", name], check=True, creationflags=CREATE_NO_WINDOW)
+        return
+
+
+def getFileProperties(fname: str) -> dict:
     """
     Read all properties of the given file return them as a dictionary.
     """
@@ -178,7 +183,7 @@ def getFileProperties(fname):
             strInfo[propName] = win32api.GetFileVersionInfo(fname, strInfoPath)
 
         props["StringFileInfo"] = strInfo
-    except:
+    except (win32api.error, IndexError, OSError):
         pass
 
     return props
@@ -229,90 +234,80 @@ def cut_dir(src_dir: str, dest_dir: str, remove_old_dir: bool = True) -> int:
     return 0
 
 
-def downloader(url: str, file_path: str, proxy_dict: dict = None, verbose=True, *, overwrite: bool = False):
-    # 路径合法性检测
+def downloader(
+    url: str, file_path: str, proxy_dict: dict = None, verbose: bool = True, *, overwrite: bool = False
+) -> int:
     dest_dir = os.path.dirname(file_path)
-    if not os.path.exists(dest_dir):
+    if not os.path.isdir(dest_dir):
         print(f"目标目录不存在：{dest_dir}")
         return -1
     if os.path.isdir(file_path):
         print("目标路径错误！请输入文件路径，而非目录")
         return -1
-    if proxy_dict is None:
-        proxy_dict = {}
-    if verbose:
-        if os.path.isfile(file_path) and not overwrite:
-            while True:
-                print("目标文件已存在，是否覆盖？(Y/N) ", end="")
-                input_confirm = input().upper()
-                if input_confirm == "N":
-                    while True:
-                        print("是否直接使用已存在的文件？(Y/N) ", end="")
-                        input_confirm2 = input().upper()
-                        if input_confirm2 == "N":
-                            return -1
-                        elif input_confirm2 == "Y":
-                            return 0
-                        else:
-                            continue
-                elif input_confirm == "Y":
-                    break
-                else:
-                    continue
+    progress = download_progress.get()
+    if not overwrite and os.path.isfile(file_path):
+        if ask := ask_user.get():
+            info = os.stat(file_path)
+            modified = time.strftime("%Y-%m-%d %H:%M", time.localtime(info.st_mtime))
+            detail = f"{file_path}\n{info.st_size / 1024**2:.2f} MB  ·  {modified}"
+            if not info.st_size:
+                ask("已有文件为空", detail, "重新下载")
+            elif ask("已有同名文件，请确认来源和版本", detail, "重新下载", "使用已有文件") == 1:
+                current = os.stat(file_path)
+                if current.st_size != info.st_size or current.st_mtime_ns != info.st_mtime_ns:
+                    print(f"文件已变更，请重新确认：{file_path}")
+                    return -1
+                if progress:
+                    progress(info.st_size, info.st_size)
+                print(f"使用已有文件：{file_path}")
+                return 0
+        elif verbose and not _confirm("目标文件已存在，是否覆盖？"):
+            return 0 if _confirm("是否直接使用已存在的文件？") else -1
 
-    # https://blog.csdn.net/programmer_yf/article/details/80512428
-    size = 0  # 已下载文件大小
-    chunk_size = 1024  # 每次下载1024b
+    start = time.monotonic()
+    tmp_path = ""
     try:
-        file_response = requests.get(url, stream=True, proxies=proxy_dict, timeout=10)
-    except:
-        print("下载链接请求失败！")
+        with requests.get(url, stream=True, proxies=proxy_dict, timeout=10) as response:
+            if response.status_code != requests.codes.ok:
+                print(f"下载链接请求失败！响应状态码：{response.status_code}")
+                return -1
+            size = int(response.headers.get("content-length", 0))
+            if size <= 0:
+                print("下载链接有误！")
+                return -1
+            print(f"[文件大小]: {size / 1024**2:.2f} MB")
+            received = next_report = 0
+            with NamedTemporaryFile(dir=dest_dir, delete=False) as tmp:
+                tmp_path = tmp.name
+                for data in response.iter_content(chunk_size=65536):
+                    tmp.write(data)
+                    received += len(data)
+                    if progress:
+                        now = time.monotonic()
+                        if now >= next_report and received < size:
+                            progress(received, size)
+                            next_report = now + 0.1
+                    else:
+                        percent = received * 100 / size
+                        if verbose or percent >= next_report:
+                            print(f"\r[下载进度]: {'>' * int(percent / 2)}{percent:.2f}%", end="")
+                            next_report = (int(percent / 10) + 1) * 10
+            if received != size:
+                print("下载文件大小不符！")
+                return -1
+            os.replace(tmp_path, file_path)
+    except (requests.RequestException, OSError, ValueError) as e:
+        print(f"下载失败：{e}")
         return -1
-    if file_response.status_code == requests.codes.ok:
-        start_time = time.time()
-        print("下载链接请求成功，即将开始下载！")
-        try:
-            file_size = int(file_response.headers["content-length"])
-        except KeyError:
-            print("下载链接有误！")
-            return -1
-        except Exception as e:
-            print(e)
-            return -1
-        if file_response.status_code == requests.codes.ok:
-            print("[文件大小]: {:0.2f} MB".format(file_size / chunk_size / 1024))
-            with open(file_path, "wb") as f:
-                for data in file_response.iter_content(chunk_size=chunk_size):
-                    f.write(data)
-                    size += len(data)
-                    # 进度条
-                    if verbose:
-                        print(
-                            "\r"
-                            + "[下载进度]: {}{:.2f}%".format(
-                                ">" * int(size * 50 / file_size), float(size / file_size * 100)
-                            ),
-                            end="",
-                        )
-                    else:  # 避免过于频繁的print
-                        percent = float(size / file_size * 100)
-                        # 百分比为整十（精确到小数点后1位）才会print，且避免重复
-                        percent_10x = int(percent * 10)
-                        if "percent_10x_last" not in dir():  # 未定义变量（第一次循环）
-                            percent_10x_last = -1
-                        if percent_10x % 100 == 0 and percent_10x != percent_10x_last:
-                            print(
-                                "\r" + "[下载进度]: {}{:.2f}%".format(">" * int(size * 50 / file_size), percent), end=""
-                            )
-                            percent_10x_last = percent_10x
-
-        end_time = time.time()
-        print("")
-        print("下载完成！用时 {:.2f} 秒".format(end_time - start_time))
-        return 0
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    if progress:
+        progress(received, size)
     else:
-        print(f"下载链接请求失败！响应状态码：{file_response.status_code}")
-        return -1
+        print()
+    print(f"下载完成！用时 {time.monotonic() - start:.2f} 秒")
+    return 0
 
 
 def downloader_idm(exe_path: str, url: str, file_path: str):
@@ -481,7 +476,7 @@ def replace_dir(src_dir: str, dest_dir: str, whitelist: set[str]) -> None:
         print(f"旧目录移入回收站失败：{backup}")
 
 
-def empty_dir(dir_path: str, to_trash=False, whitelist: list = None):
+def empty_dir(dir_path: str, to_trash: bool = False, whitelist: list = None) -> int:
     # 路径合法性检测
     if not os.path.isdir(dir_path):
         print(f"目标目录不存在：{dir_path}")
@@ -499,12 +494,15 @@ def empty_dir(dir_path: str, to_trash=False, whitelist: list = None):
             for item in os.listdir(dir_path):
                 if item in whitelist:
                     shutil.move(os.path.join(dir_path, item), os.path.join(tmp_dir, item))
-        if send2trash(dir_path):
+        failed = send2trash(dir_path)
+        if failed:
             print(f"无法删除：{dir_path}")
         else:
             os.mkdir(dir_path)
-            if whitelist:
-                cut_dir(tmp_dir, dir_path)
+        if whitelist:
+            cut_dir(tmp_dir, dir_path)
+        if failed:
+            return -1
     else:
         for item in os.listdir(dir_path):
             if item in whitelist:
@@ -535,35 +533,24 @@ def empty_dir(dir_path: str, to_trash=False, whitelist: list = None):
         return 0
 
 
-def empty_dir_interact(dir_path: str, to_trash=False, whitelist: list = None, verbose=True):
-    if whitelist is None:
-        whitelist = []
-    if verbose:
-        while True:
-            print(f'是否清空"{dir_path}"？(Y/N) ', end="")
-            input_confirm = input().upper()
-            if input_confirm == "N":
-                return -1
-            elif input_confirm == "Y":
-                break
-            else:
-                continue
-        while True:
-            result = empty_dir(dir_path, to_trash, whitelist)
-            if result == -1:
-                while True:
-                    print("是否重试？(Y/N) ", end="")
-                    input_retry = input().upper()
-                    if input_retry == "N":
-                        return -1
-                    elif input_retry == "Y":
-                        break
-                    else:
-                        continue
-            else:
-                return 0
-    else:
-        return empty_dir(dir_path, to_trash, whitelist)
+def empty_dir_interact(dir_path: str, to_trash: bool = False, whitelist: list = None, verbose: bool = True) -> int:
+    ask = ask_user.get()
+    if ask:
+        detail = os.path.abspath(dir_path)
+        if whitelist:
+            detail += "\n保留：" + "、".join(whitelist)
+        action = "移入回收站" if to_trash else "永久删除"
+        ask(f"安装前将清空目录，旧文件将{action}", detail, "清空并继续")
+    elif verbose and not _confirm(f'是否清空"{dir_path}"？'):
+        return -1
+    while True:
+        result = empty_dir(dir_path, to_trash, whitelist)
+        if result != -1:
+            return result
+        if ask:
+            ask("清空目录失败", f"请关闭占用文件的程序后重试。\n{dir_path}", "重试")
+        elif not verbose or not _confirm("是否重试？"):
+            return -1
 
 
 def fuzzy_search_file(path_pattern: str, index=-1):

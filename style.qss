@@ -1,0 +1,72 @@
+QWidget {
+    color: $text;
+    font: 13px "Microsoft YaHei UI", "Segoe UI";
+}
+#window { background: $bg; }
+#title { font-size: 23px; font-weight: 700; }
+#counter { color: $brand; }
+#available { color: $ready; font-weight: 700; }
+#summary { color: $dim; }
+#stamp, #repo, #header QLabel, #details, #info { font-size: 12px; color: $dim; }
+#sheet, QPlainTextEdit { background: $paper; border: 1px solid $rule; border-radius: 10px; }
+#header { background: $quiet; border-top-left-radius: 9px; border-top-right-radius: 9px; }
+#list, QScrollArea { background: $paper; border: none; }
+#row { border-top: 1px solid $rule; }
+#row:hover { background: $quiet; }
+Logo { background: $logo; border-radius: 7px; }
+#name, #repo, #version { font-family: "Segoe UI", "Microsoft YaHei UI"; }
+#name, #question, #version { font-size: 14px; }
+#name { font-weight: 600; }
+#question { font-weight: 700; }
+#details { padding: 0 18px 12px 68px; qproperty-indent: 0; }
+#prompt { background: $tint; border-left: 3px solid $progress; }
+#status { min-width: 95px; border-radius: 7px; }
+#status[tone="dim"] { background: rgba(128, 136, 146, 0.12); }
+#status[tone="ready"] { background: rgba(42, 134, 255, 0.15); }
+#status[tone="latest"] { background: rgba(21, 184, 112, 0.08); }
+#status[tone="install"] { background: rgba(162, 90, 255, 0.16); }
+#status[tone="success"] { background: rgba(21, 184, 112, 0.14); }
+#status[tone="danger"] { background: rgba(255, 55, 91, 0.15); }
+#status[tone="waiting"] { background: rgba(255, 194, 15, 0.22); }
+#caption, QLabel[tone="download"] { font-weight: 700; }
+#caption[tone="latest"], #caption[tone="dim"] { font-weight: 400; }
+QLabel[tone="ready"] { color: $ready; }
+QLabel[tone="install"] { color: $install; }
+QLabel[tone="waiting"] { color: $waiting; }
+QLabel[tone="download"] { color: $brand; }
+QLabel[tone="dim"] { color: $dim; }
+QLabel[tone="success"], QLabel[tone="latest"] { color: $success; }
+QLabel[tone="danger"] { color: $danger; }
+QToolButton, #glyph { font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
+#glyph { min-width: 16px; qproperty-alignment: AlignCenter; }
+#status #glyph, #refresh #glyph { padding-top: 1px; }
+#glyph[tone="ready"], #activity #glyph { font-size: 13px; }
+#glyph[tone="install"], #refresh #glyph { font-size: 14px; }
+QPushButton, QToolButton { background: transparent; color: $dim; border: 1px solid transparent; border-radius: 6px; outline: none; }
+QToolButton:hover, #activity:hover, QToolButton:checked { background: $track; color: $text; }
+QToolButton:disabled { color: $edge; }
+#action, #choice, #cancel { background: $paper; border-color: $edge; color: $brand; font-weight: 700; }
+#choice, #cancel { padding: 6px 12px; }
+#cancel { color: $dim; font-weight: 400; }
+#action[tone="ready"] { color: $ready; }
+#action[tone="danger"] { color: $danger; }
+#action:hover { background: $quiet; }
+#choice:hover, #cancel:hover { background: $tint; }
+#refresh { background: $brand; border-radius: 7px; }
+#refresh QLabel { color: $onbrand; font-weight: 700; }
+#refresh:hover { background: $progress; }
+#refresh:pressed, #action:pressed, #choice:pressed { background: $text; color: $paper; }
+#refresh:disabled { background: $track; }
+#refresh QLabel:disabled, #activity QLabel { color: $dim; }
+#window [keyboardFocus="true"] { border-color: $brand; }
+#refresh[keyboardFocus="true"] { border: 2px solid $text; }
+QPlainTextEdit { font-size: 12px; padding: 6px 10px; }
+QProgressBar { border: none; border-radius: 2px; background: $track; }
+QProgressBar::chunk { border-radius: 2px; background: $progress; }
+#overall { background: $edge; border-radius: 3px; }
+#overall::chunk { border-radius: 3px; }
+QScrollBar:vertical { width: 14px; background: $paper; }
+QScrollBar::handle:vertical { background: $edge; min-height: 30px; border-radius: 3px; margin: 3px 4px; }
+QScrollBar::handle:vertical:hover { background: $dim; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
