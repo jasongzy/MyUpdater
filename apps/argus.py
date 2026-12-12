@@ -1,5 +1,6 @@
 import os
 import sys
+from functools import partial
 from tempfile import NamedTemporaryFile
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -7,33 +8,14 @@ sys.path.append(ROOT_DIR)
 import utils.file_io as file_io
 from utils.github_release import GitHubRelease
 
+# https://github.com/Ray-lea/Argus
+
 ID = "argus"
 REPO = "Ray-lea/Argus"
 FILENAME = "Argus_x64.exe"
 
 app = GitHubRelease(REPO)
-
-
-def init(check_release: bool = True) -> None:
-    app.local_dir = file_io.get_config(ID, "path")
-    app.exe_path = os.path.join(app.local_dir, FILENAME)
-    if not os.path.isdir(app.local_dir):
-        print(f'本地目录配置有误："{app.local_dir}" 不存在！')
-        return
-    app.local_version = file_io.get_exe_version(app.exe_path)
-    if check_release:
-        try:
-            include_pre = int(file_io.get_config(ID, "pre_release") or 0)
-        except ValueError:
-            print(f"[{ID}] Pre-release 开关配置有误")
-            include_pre = 0
-        app.check_release(
-            include_pre,
-            file_io.get_config("common", "proxy_dict"),
-            file_io.get_config("common", "github_oauth"),
-        )
-        app.release_file_name = file_io.get_config(ID, "release_file")
-        app.release_file_url = app.get_download_url(version_replace=True)
+init = partial(app.init, ID, FILENAME)
 
 
 def update(verbose: bool = True) -> int:

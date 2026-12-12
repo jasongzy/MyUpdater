@@ -31,8 +31,7 @@ def get_prober_version():
     return local_version
 
 
-def init(check_release=True):
-    app.release_file_name = file_io.get_config(ID, "release_file")
+def init(check_release: bool = True) -> None:
     app.local_dir = file_io.get_config(ID, "path")
     if not os.path.isdir(app.local_dir):
         print(f'本地目录配置有误："{app.local_dir}" 不存在！')
@@ -40,22 +39,11 @@ def init(check_release=True):
     app.local_version = get_prober_version()
     if current_filename:
         app.exe_path = os.path.join(app.local_dir, current_filename)
-    include_pre = file_io.get_config(ID, "pre_release")
-    if include_pre:
-        try:
-            include_pre = int(include_pre)
-        except TypeError:
-            print(f"[{ID}] Pre-release 开关配置有误")
-            include_pre = 0
     if check_release:
-        app.check_release(
-            include_pre,
-            file_io.get_config("common", "proxy_dict"),
-            file_io.get_config("common", "github_oauth"),
-        )
+        app.check_app_release(ID)
 
 
-def update(verbose=True):
+def update(verbose: bool = True) -> int:
     old_exist = bool(current_filename)
     if old_exist:
         old_file = os.path.join(app.local_dir, current_filename)

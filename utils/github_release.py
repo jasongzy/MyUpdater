@@ -1,7 +1,16 @@
 import json
 import os
+import sys
+from collections.abc import Callable
+from subprocess import CalledProcessError
+from tempfile import TemporaryDirectory
 
 import requests
+import win32security
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(ROOT_DIR)
+from utils import file_io
 
 GITHUB_API = "https://api.github.com"
 
@@ -71,11 +80,43 @@ class GitHubRelease:
 
     version_str_processor = None
 
-    def __init__(self, repo: str):
+    def __init__(self, repo: str, get_version: Callable[[str], str] = file_io.get_exe_version):
         self.repo = repo
         self.repo_url = f"https://github.com/{repo}"
+        self.get_version = get_version
 
-    def check_release(self, include_pre=False, proxy_dict: dict = None, oauth_token=""):
+    def init(
+        self, app_id: str, filename: str, check_release: bool = True, *, fuzzy: bool = False, keep_v: bool = False
+    ) -> None:
+        self.local_dir = file_io.get_config(app_id, "path")
+        self.exe_path = os.path.join(self.local_dir, filename)
+        self.local_version = "0.0.0.0"
+        if not os.path.isdir(self.local_dir):
+            print(f'本地目录配置有误："{self.local_dir}" 不存在！')
+            return
+        if os.path.isfile(self.exe_path):
+            self.local_version = self.get_version(self.exe_path) or self.local_version
+        if check_release:
+            self.check_app_release(app_id, fuzzy=fuzzy, keep_v=keep_v)
+
+    def check_app_release(self, app_id: str, *, fuzzy: bool = False, keep_v: bool = False) -> None:
+        try:
+            include_pre = int(file_io.get_config(app_id, "pre_release") or 0)
+        except ValueError:
+            print(f"[{app_id}] Pre-release 开关配置有误")
+            include_pre = 0
+        self.release_file_name = file_io.get_config(app_id, "release_file")
+        self.check_release(
+            include_pre,
+            file_io.get_config("common", "proxy_dict"),
+            file_io.get_config("common", "github_oauth"),
+        )
+        if self.latest_version and "$" in self.release_file_name:
+            self.release_file_url = self.get_download_url(fuzzy=fuzzy, version_replace=not fuzzy, keep_v=keep_v)
+
+    def check_release(self, include_pre: bool = False, proxy_dict: dict = None, oauth_token: str = "") -> None:
+        self.latest_version = self.release_file_url = self.release_body = ""
+        self.release_assets = []
         api = f"{GITHUB_API}/repos/{self.repo}/releases"
         headers = {"Authorization": f"token {oauth_token}"} if oauth_token else {}
         if not include_pre:
@@ -97,7 +138,7 @@ class GitHubRelease:
             self.latest_version = json_dict["tag_name"]
             self.release_assets: "list[dict[str, str]]" = json_dict["assets"]
             self.release_body = json_dict["body"]
-            if self.release_file_name:
+            if self.release_file_name and "$" not in self.release_file_name:
                 self.release_file_url = self.get_download_url()
         else:
             print(f"Request failed: {response.status_code}")
@@ -169,6 +210,48 @@ class GitHubRelease:
                 else:
                     print(f"未找到指定的 Release 文件！（{self.release_file_name}）")
             return -2 if not self.release_file_url else 0
+
+    def _matches_release(self, version: str) -> bool:
+        expected = self.latest_version.removeprefix("v")
+        if not version or not expected:
+            return False
+        if self.version_str_processor:
+            return self.version_str_processor(version) == self.version_str_processor(expected)
+        return version == expected or (expected.count(".") == 2 and version == expected + ".0")
+
+    def update_zip(self, app_id: str, verbose: bool = True, default_whitelist: str = "") -> int:
+        if not os.path.isdir(self.local_dir):
+            print(f'本地目录配置有误："{self.local_dir}" 不存在！')
+            return -1
+        if not self.release_file_url:
+            print(f"未找到指定的 Release 文件！（{self.release_file_name}）")
+            return -1
+        name = file_io.get_config(app_id, "name", app_id)
+        local_dir = os.path.abspath(self.local_dir)
+        filename = os.path.basename(self.exe_path)
+        whitelist = {os.path.normcase(item) for item in file_io.get_whitelist(app_id, default_whitelist)}
+        whitelist.discard(os.path.normcase(filename))
+        try:
+            with TemporaryDirectory() as tmp, TemporaryDirectory(dir=os.path.dirname(local_dir)) as staged:
+                archive = os.path.join(tmp, "release.zip")
+                proxy = file_io.get_config("common", "proxy_dict")
+                if file_io.downloader(self.release_file_url, archive, proxy, verbose=verbose):
+                    return -1
+                file_io.copy_acl(local_dir, staged)
+                if file_io.unpack_zip(archive, staged):
+                    return -1
+                exe_path = os.path.join(staged, filename)
+                version = self.get_version(exe_path) if os.path.isfile(exe_path) else ""
+                if not self._matches_release(version):
+                    print("校验失败，请重新下载！")
+                    return -1
+                file_io.replace_dir(staged, local_dir, whitelist)
+                self.local_version = version
+        except (OSError, win32security.error, CalledProcessError) as e:
+            print(f"{name} 更新失败：{e}")
+            return -1
+        print(f"{name} {self.local_version} 更新成功！")
+        return 0
 
     def update_interact(self, update):
         print(f"本地版本：{self.local_version}")

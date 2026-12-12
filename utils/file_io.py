@@ -7,10 +7,11 @@ import sys
 import tarfile
 import time
 import zipfile
-from subprocess import call
+from subprocess import CREATE_NO_WINDOW, PIPE, STDOUT, call, run
 
 import requests
 import win32api
+import win32security
 
 CONFIG = {}
 
@@ -110,6 +111,11 @@ def get_config(section: str, key: str, default="", verbose=True) -> str:
         return ""
 
 
+def get_whitelist(section: str, default: str = "") -> list[str]:
+    value = get_config(section, "whitelist") or default
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 def terminate_process(name: str, verbose=False):
     tasklist = "".join(os.popen(f'tasklist /FI "IMAGENAME eq {name}"').readlines())
     if "PID" in tasklist:  # 进程存在
@@ -178,27 +184,29 @@ def getFileProperties(fname):
     return props
 
 
-def get_exe_version(path: str, use_product_version=False):
-    # 路径合法性检测
-    if not os.path.isfile(path):
-        print(f"目标文件不存在：{path}")
-        return "0.0.0.0"
+def get_exe_version(path: str) -> str:
+    return getFileProperties(path)["FileVersion"] or "0.0.0.0"
 
+
+def get_product_version(path: str, product_name: str = "") -> str:
+    info = getFileProperties(path)["StringFileInfo"] or {}
+    if product_name and info.get("ProductName") != product_name:
+        return ""
+    return (info.get("ProductVersion") or "").partition("+")[0]
+
+
+def get_cli_version(path: str) -> str:
+    name = os.path.splitext(os.path.basename(path))[0]
     try:
-        # info = win32api.GetFileVersionInfo(path, os.sep)
-        info = getFileProperties(path)
-    except Exception as e:
-        print(e)
+        result = run([path, "-v"], stdout=PIPE, stderr=STDOUT, creationflags=CREATE_NO_WINDOW)
+    except OSError as e:
+        print(f"{name} 版本读取失败：{e}")
         return "0.0.0.0"
-
-    if use_product_version:
-        version = info["StringFileInfo"]["ProductVersion"]
-    else:
-        # ms = info["FileVersionMS"]
-        # ls = info["FileVersionLS"]
-        # version = "{}.{}.{}.{}".format(win32api.HIWORD(ms), win32api.LOWORD(ms), win32api.HIWORD(ls), win32api.LOWORD(ls))
-        version = info["FileVersion"]
-    return version
+    fields = result.stdout.decode(errors="replace").partition("\n")[0].split()
+    if result.returncode == 0 and len(fields) >= 2 and fields[0] == name:
+        return fields[1]
+    print(f"未找到 {name} 本地版本！")
+    return "0.0.0.0"
 
 
 def cut_dir(src_dir: str, dest_dir: str, remove_old_dir: bool = True) -> int:
@@ -415,6 +423,62 @@ def unpack_7z_exe(file_path: str, dest_dir: str, *args, **kwargs):
     call([file_path, f"-o{dest_dir}", "-y"])
     print("解压成功！")
     return 0
+
+
+def get_owner_sid(path: str) -> str:
+    sd = win32security.GetNamedSecurityInfo(
+        path, win32security.SE_FILE_OBJECT, win32security.OWNER_SECURITY_INFORMATION
+    )
+    return win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner())
+
+
+def copy_acl(source: str, dest: str) -> None:
+    flags = win32security.DACL_SECURITY_INFORMATION
+    kind = win32security.SE_FILE_OBJECT
+    sd = win32security.GetNamedSecurityInfo(source, kind, flags)
+    if sd.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED:
+        flags |= win32security.PROTECTED_DACL_SECURITY_INFORMATION
+    else:
+        flags |= win32security.UNPROTECTED_DACL_SECURITY_INFORMATION
+    win32security.SetNamedSecurityInfo(dest, kind, flags, None, None, sd.GetSecurityDescriptorDacl(), None)
+
+
+def _copy_preserved(src: str, dest: str) -> None:
+    if os.lstat(src).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"无法保留重解析点：{src}")
+    if os.path.isdir(src):
+        os.makedirs(dest, exist_ok=True)
+        copy_acl(src, dest)
+        for name in os.listdir(src):
+            _copy_preserved(os.path.join(src, name), os.path.join(dest, name))
+    else:
+        with open(dest, "ab"):
+            pass
+        copy_acl(src, dest)
+        shutil.copy2(src, dest)
+
+
+def replace_dir(src_dir: str, dest_dir: str, whitelist: set[str]) -> None:
+    for name in os.listdir(dest_dir):
+        if os.path.normcase(name) in whitelist:
+            _copy_preserved(os.path.join(dest_dir, name), os.path.join(src_dir, name))
+    owner = get_owner_sid(dest_dir)
+    if owner != get_owner_sid(src_dir):
+        icacls = os.path.join(win32api.GetSystemDirectory(), "icacls.exe")
+        run(
+            [icacls, src_dir, "/setowner", f"*{owner}", "/T", "/L", "/Q"],
+            check=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    backup = dest_dir + ".old"
+    os.rename(dest_dir, backup)
+    try:
+        os.rename(src_dir, dest_dir)
+    except OSError:
+        os.rename(backup, dest_dir)
+        raise
+    if send2trash(backup):
+        print(f"旧目录移入回收站失败：{backup}")
 
 
 def empty_dir(dir_path: str, to_trash=False, whitelist: list = None):
